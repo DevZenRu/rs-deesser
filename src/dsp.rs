@@ -137,26 +137,42 @@ pub fn design_band_pass(sample_rate: f64, band_lo: f64, band_hi: f64) -> BandPas
 /// is about 2800 multiply-adds per input sample across all ten bands.
 pub struct Fir {
     taps: Vec<f32>,
-    history: Vec<f32>,
+    history: Vec<f32>, // Size must be 2 * taps.len()
+    index: usize,      // Tracks the current write head
 }
 
 impl Fir {
     pub fn new(taps: Vec<f32>) -> Self {
         assert!(!taps.is_empty());
-        let history = vec![0.0; taps.len()];
+        let history = vec![0.0; taps.len() * 2];
         Fir {
             taps,
             history,
+            index: 0,
         }
     }
 
     /// Feeds one sample and returns one output sample.
     pub fn process(&mut self, sample: f32) -> f32 {
-        self.history.rotate_right(1);
-        self.history[0] = sample;
+        let n = self.taps.len();
+
+        // 1. O(1) Update: Write to both logical positions in the doubled buffer
+        self.history[self.index] = sample;
+        self.history[self.index + n] = sample;
+
+        // 2. Get a perfectly contiguous historical slice matching the taps window
+        // As index goes 0 -> n-1, the slice moves backwards/forwards seamlessly
+        let history_window = &self.history[self.index .. self.index + n];
+
+        // 3. Advance ring index backwards (since you walked history backwards in time)
+        if self.index == 0 {
+            self.index = n - 1;
+        } else {
+            self.index -= 1;
+        }
 
         // Walk the taps forwards and the history backwards in time.
-        Fir::simd_mult_and_sum(self.taps.as_slice(), self.history.as_slice())
+        Fir::simd_mult_and_sum(self.taps.as_slice(), history_window)
     }
 
     pub fn simd_mult_and_sum(a: &[f32], b: &[f32]) -> f32 {
@@ -185,7 +201,6 @@ impl Fir {
 
         total_sum
     }
-
 }
 
 // ---------------------------------------------------------------------------
@@ -321,7 +336,10 @@ mod tests {
         let mut fir = Fir::new(kernel.taps.clone());
         // One octave below the band: should be far down the stop band.
         let amplitude = measure_amplitude(|x| fir.process(x), 1300.0, 8192);
-        assert!(amplitude < 0.02, "expected strong rejection, measured {amplitude}");
+        assert!(
+            amplitude < 0.02,
+            "expected strong rejection, measured {amplitude}"
+        );
     }
 
     #[test]
