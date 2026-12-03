@@ -1,12 +1,14 @@
 //! Signal processing building blocks: a band-pass FIR used by the detector and
 //! a peaking (bell) IIR filter used by the repair stage.
 //!
-//! Everything here is plain scalar floating point arithmetic.  No SIMD, no
-//! FFT, no lookup tables: the intent is that a reader who knows what an FIR
-//! and a biquad are can follow the code line by line.  Filter design is done
-//! in `f64` (it happens once, at start-up), the sample-by-sample work is done
-//! in `f32` for the FIR and in `f64` for the biquad, whose feedback path is
-//! more sensitive to rounding.
+//! The FIR inner product is the one place that is not plain scalar arithmetic:
+//! it runs through `wide`, because a loop over a wrapped ring buffer cannot be
+//! vectorised and the detector needs it to be (see `Cost` in the README).  The
+//! rest is meant to be followable line by line by a reader who knows what an
+//! FIR and a biquad are; there is no FFT and no lookup table.  Filter design is
+//! done in `f64` (it happens once, at start-up), the sample-by-sample work is
+//! done in `f32` for the FIR and in `f64` for the biquad, whose feedback path
+//! is more sensitive to rounding.
 
 use std::f64::consts::PI;
 use wide::f32x16;
@@ -132,13 +134,21 @@ pub fn design_band_pass(sample_rate: f64, band_lo: f64, band_hi: f64) -> BandPas
 
 /// A direct form FIR filter: `y[n] = sum(taps[m] * x[n-m])`.
 ///
-/// The history is kept in a circular buffer, so no samples are ever moved
-/// around.  Cost is one multiply-add per tap per sample; for this program that
-/// is about 2800 multiply-adds per input sample across all ten bands.
+/// The history is a circular buffer, so no samples are ever moved around.  It
+/// is twice as long as the tap list and every sample is written to both slots
+/// that map to it, which is what lets the inner product read the whole window
+/// as one contiguous slice: a buffer wrapped at `taps.len()` cannot be read as
+/// a slice, and a loop over it does not vectorise.  Cost is one multiply-add
+/// per tap per sample; for this program that is about 2800 multiply-adds per
+/// input sample across all ten bands.
 pub struct Fir {
     taps: Vec<f32>,
-    history: Vec<f32>, // Size must be 2 * taps.len()
-    index: usize,      // Tracks the current write head
+    /// Twice `taps.len()`.  A sample stored at `i` is also stored at
+    /// `i + taps.len()`, so every window of `taps.len()` slots is contiguous.
+    history: Vec<f32>,
+    /// Write head: `history[index..index + taps.len()]` is the window the taps
+    /// see, newest sample first.
+    index: usize,
 }
 
 impl Fir {
@@ -156,45 +166,53 @@ impl Fir {
     pub fn process(&mut self, sample: f32) -> f32 {
         let n = self.taps.len();
 
-        // 1. O(1) Update: Write to both logical positions in the doubled buffer
+        // Record the sample in both slots that map to it; O(1), nothing moves.
         self.history[self.index] = sample;
         self.history[self.index + n] = sample;
 
-        // 2. Get a perfectly contiguous historical slice matching the taps window
-        // As index goes 0 -> n-1, the slice moves backwards/forwards seamlessly
-        let history_window = &self.history[self.index .. self.index + n];
+        // The window the taps are about to walk: newest sample first, oldest
+        // last, and contiguous precisely because the buffer is doubled.
+        let history_window = &self.history[self.index..self.index + n];
 
-        // 3. Advance ring index backwards (since you walked history backwards in time)
+        // The window slides one slot down for every new sample, so the head
+        // moves backwards and wraps around to the end of the tap list.
         if self.index == 0 {
             self.index = n - 1;
         } else {
             self.index -= 1;
         }
 
-        // Walk the taps forwards and the history backwards in time.
         Fir::simd_mult_and_sum(self.taps.as_slice(), history_window)
     }
 
+    /// Dot product of two equally long slices: whole 16 lane vectors first, a
+    /// scalar tail for whatever does not fill one.
+    ///
+    /// Accumulating sixteen lanes separately rounds differently from a single
+    /// running accumulator, so the output of a vectorised FIR is not bit
+    /// identical to that of a scalar one.  Everything downstream of it, peak
+    /// detection over 10 ms blocks and dB thresholds, is far coarser than that
+    /// difference.
     pub fn simd_mult_and_sum(a: &[f32], b: &[f32]) -> f32 {
         assert_eq!(a.len(), b.len());
 
-        // Chunk your slices into 16-element segments using stable 'as_chunks'
+        // Split off as many full 16 element lanes as the length allows.
         let (a_chunks, a_remainder) = a.as_chunks::<16>();
         let (b_chunks, b_remainder) = b.as_chunks::<16>();
 
         let mut sum_vector = f32x16::ZERO;
 
-        // 1. SIMD Loop: Multiplies 16 lanes at once and accumulates vertically
+        // Multiply 16 lanes at once and accumulate vertically.
         for (a_chunk, b_chunk) in a_chunks.iter().zip(b_chunks.iter()) {
             let va = f32x16::from(*a_chunk);
             let vb = f32x16::from(*b_chunk);
             sum_vector += va * vb;
         }
 
-        // 2. Horizontal Reduction: Sum all lanes inside the SIMD vector
+        // Collapse the accumulator lanes into one scalar.
         let mut total_sum: f32 = sum_vector.to_array().iter().sum();
 
-        // 3. Clean up leftover elements (if array size is not a multiple of 16)
+        // Whatever did not fill a vector, added the slow way.
         for (x, y) in a_remainder.iter().zip(b_remainder.iter()) {
             total_sum += x * y;
         }

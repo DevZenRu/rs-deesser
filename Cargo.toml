@@ -3,10 +3,15 @@ name = "rs-deesser"
 version = "0.1.0"
 edition = "2021"
 description = "Streaming de-esser for 16-bit mono 44100 Hz WAV files"
+# Driven by `wide` and its `safe_arch`, which both require 1.89.  The FIR
+# inner product additionally uses `slice::as_chunks`, stable since 1.88.
+rust-version = "1.89"
 
-# No dependencies on purpose.  The WAV container, the sample pipeline and all
-# of the signal processing are implemented from scratch in this crate, so that
-# the whole algorithm can be read in one place.
+# Exactly one dependency, and only because stable Rust has no portable SIMD
+# intrinsics: `wide` vectorises the FIR inner product, which is what keeps the
+# detector ahead of real time (see `Cost` in the README).  The WAV container,
+# the sample pipeline and the filter design are still implemented from scratch
+# in this crate, so that the algorithm can be read in one place.
 [dependencies]
 wide = "1.7.0"
 

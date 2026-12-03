@@ -1,12 +1,16 @@
 # rs-deesser
 
 A de-esser for 16-bit mono 44100 Hz WAV files, implemented as a streaming
-iterator pipeline with no third-party crates.
+iterator pipeline. The only third-party crate is `wide`, which vectorises the
+inner product of the detector's FIR filters; everything else, down to the WAV
+parser, is in this crate.
 
 ```sh
 cargo build --release
 target/release/rs-deesser input.wav output.wav
 ```
+
+Requires Rust 1.89 or newer, which is the minimum `wide` declares for itself.
 
 Options:
 
@@ -132,13 +136,26 @@ x86-64 CPU rather than only on machines as new as the one that built it.
 Measured on a ten minute file (`--release`):
 
 * peak resident memory: **3 MB**, the same as for a ten second file
-  (the static musl build uses about 1 MB);
-* run time: about 47 s, i.e. roughly 13x faster than real time;
+  (the static musl build uses about 1 MB, and the doubled FIR histories are
+  about 11 KB of that);
+* run time: about 47 s, i.e. roughly 13x faster than real time. This was
+  measured before the FIR inner product was vectorised; see below;
 * the musl and the glibc build produce bit identical output.
 
 The detector is the expensive part: ten FIRs of 448 .. 157 taps, about 2800
-multiply-accumulates per input sample. It is written as a plain scalar loop for
-readability; an FFT based convolution would be much faster.
+multiply-accumulates per input sample. Its inner product is a SIMD dot product
+over a contiguous history (`Fir` in `src/dsp.rs`); an FFT based convolution
+would still be faster.
+
+That vectorisation is worth about **4.6x**. Measured on a 64 minute file on the
+2 vCPU machine this runs on in production, static musl build and therefore the
+baseline x86-64 instruction set: **176 s** with the SIMD inner product against
+**812 s** with the scalar loop it replaced, i.e. roughly 22x real time instead
+of 4.7x. The gain has nothing to do with `-C target-cpu=native`, because the
+scalar loop could not be vectorised in the first place: following a wrapped
+ring buffer index is a data-dependent chain, and the binary it produced has not
+a single packed floating point instruction in it. Passing `+avx2,+fma` would
+widen the vectors further, at the cost of no longer running on older CPUs.
 
 ## Tests
 
