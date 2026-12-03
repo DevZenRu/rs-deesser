@@ -9,7 +9,7 @@
 //! more sensitive to rounding.
 
 use std::f64::consts::PI;
-
+use wide::f32x16;
 // ---------------------------------------------------------------------------
 // Window function
 // ---------------------------------------------------------------------------
@@ -137,37 +137,69 @@ pub fn design_band_pass(sample_rate: f64, band_lo: f64, band_hi: f64) -> BandPas
 /// is about 2800 multiply-adds per input sample across all ten bands.
 pub struct Fir {
     taps: Vec<f32>,
-    history: Vec<f32>,
-    /// Index in `history` where the newest sample is stored.
-    newest: usize,
+    history: Vec<f32>, // Size must be 2 * taps.len()
+    index: usize,      // Tracks the current write head
 }
 
 impl Fir {
     pub fn new(taps: Vec<f32>) -> Self {
         assert!(!taps.is_empty());
-        let history = vec![0.0; taps.len()];
+        let history = vec![0.0; taps.len() * 2];
         Fir {
             taps,
             history,
-            newest: 0,
+            index: 0,
         }
     }
 
     /// Feeds one sample and returns one output sample.
     pub fn process(&mut self, sample: f32) -> f32 {
-        let len = self.history.len();
-        self.history[self.newest] = sample;
+        let n = self.taps.len();
 
-        // Walk the taps forwards and the history backwards in time.
-        let mut acc = 0.0f32;
-        let mut index = self.newest;
-        for &tap in &self.taps {
-            acc += tap * self.history[index];
-            index = if index == 0 { len - 1 } else { index - 1 };
+        // 1. O(1) Update: Write to both logical positions in the doubled buffer
+        self.history[self.index] = sample;
+        self.history[self.index + n] = sample;
+
+        // 2. Get a perfectly contiguous historical slice matching the taps window
+        // As index goes 0 -> n-1, the slice moves backwards/forwards seamlessly
+        let history_window = &self.history[self.index .. self.index + n];
+
+        // 3. Advance ring index backwards (since you walked history backwards in time)
+        if self.index == 0 {
+            self.index = n - 1;
+        } else {
+            self.index -= 1;
         }
 
-        self.newest = if self.newest + 1 == len { 0 } else { self.newest + 1 };
-        acc
+        // Walk the taps forwards and the history backwards in time.
+        Fir::simd_mult_and_sum(self.taps.as_slice(), history_window)
+    }
+
+    pub fn simd_mult_and_sum(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+
+        // Chunk your slices into 16-element segments using stable 'as_chunks'
+        let (a_chunks, a_remainder) = a.as_chunks::<16>();
+        let (b_chunks, b_remainder) = b.as_chunks::<16>();
+
+        let mut sum_vector = f32x16::ZERO;
+
+        // 1. SIMD Loop: Multiplies 16 lanes at once and accumulates vertically
+        for (a_chunk, b_chunk) in a_chunks.iter().zip(b_chunks.iter()) {
+            let va = f32x16::from(*a_chunk);
+            let vb = f32x16::from(*b_chunk);
+            sum_vector += va * vb;
+        }
+
+        // 2. Horizontal Reduction: Sum all lanes inside the SIMD vector
+        let mut total_sum: f32 = sum_vector.to_array().iter().sum();
+
+        // 3. Clean up leftover elements (if array size is not a multiple of 16)
+        for (x, y) in a_remainder.iter().zip(b_remainder.iter()) {
+            total_sum += x * y;
+        }
+
+        total_sum
     }
 }
 
@@ -304,7 +336,10 @@ mod tests {
         let mut fir = Fir::new(kernel.taps.clone());
         // One octave below the band: should be far down the stop band.
         let amplitude = measure_amplitude(|x| fir.process(x), 1300.0, 8192);
-        assert!(amplitude < 0.02, "expected strong rejection, measured {amplitude}");
+        assert!(
+            amplitude < 0.02,
+            "expected strong rejection, measured {amplitude}"
+        );
     }
 
     #[test]
